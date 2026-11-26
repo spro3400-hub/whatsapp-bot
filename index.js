@@ -742,6 +742,94 @@ app.post('/test-send', requireAuth, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+app.post('/send-message', requireAuth, async (req, res) => {
+  try {
+    if (!sock || connectionState !== 'open') {
+      return res.status(503).json({ error: 'WhatsApp not connected' });
+    }
+    const rawPhone = normalizePhone(req.body?.phone);
+    const text = String(req.body?.text || '').trim();
+    const recipientName = String(req.body?.recipientName || '').trim();
+
+    if (rawPhone.length < 10) {
+      return res.status(400).json({ error: 'Valid 10-digit phone required' });
+    }
+    if (!text || text.length > 1000) {
+      return res.status(400).json({ error: 'Message must be 1–1000 characters' });
+    }
+
+    const jid = `91${rawPhone}@s.whatsapp.net`;
+    await sendHumanLikeMessage(jid, text);
+
+    sendDiscordSinglePing(
+      '📨 Voice DM Sent via Railway Bot',
+      `To: **${recipientName || rawPhone}**\nMessage: \`${text.slice(0, 180)}\``,
+      0x3498DB
+    ).catch(() => {});
+
+    res.json({ ok: true, to: jid });
+  } catch (err) {
+    lastError = `Voice DM failed: ${err.message}`;
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/tts', requireAuth, async (req, res) => {
+  try {
+    const text = String(req.body?.text || '').trim().slice(0, 500);
+    if (!text) return res.status(400).json({ error: 'Missing text' });
+
+    if (process.env.OPENAI_API_KEY) {
+      const ttsRes = await fetch('https://api.openai.com/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: process.env.OPENAI_TTS_MODEL || 'gpt-4o-mini-tts',
+          voice: process.env.OPENAI_TTS_VOICE || 'coral',
+          input: text,
+          response_format: 'mp3'
+        })
+      });
+      if (!ttsRes.ok) {
+        return res.status(502).json({ error: `OpenAI TTS HTTP ${ttsRes.status}` });
+      }
+      const buf = Buffer.from(await ttsRes.arrayBuffer());
+      res.setHeader('Content-Type', 'audio/mpeg');
+      return res.send(buf);
+    }
+
+    if (process.env.ELEVENLABS_API_KEY && process.env.ELEVENLABS_VOICE_ID) {
+      const elRes = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${process.env.ELEVENLABS_VOICE_ID}`,
+        {
+          method: 'POST',
+          headers: {
+            'xi-api-key': process.env.ELEVENLABS_API_KEY,
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg'
+          },
+          body: JSON.stringify({
+            text,
+            model_id: 'eleven_flash_v2_5'
+          })
+        }
+      );
+      if (!elRes.ok) {
+        return res.status(502).json({ error: `ElevenLabs HTTP ${elRes.status}` });
+      }
+      const buf = Buffer.from(await elRes.arrayBuffer());
+      res.setHeader('Content-Type', 'audio/mpeg');
+      return res.send(buf);
+    }
+
+    return res.status(501).json({ error: 'No cloud TTS API key configured on Railway' });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 process.on('unhandledRejection', (err) => {
   lastError = `Unhandled rejection: ${err?.message || String(err)}`;
