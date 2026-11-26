@@ -624,14 +624,82 @@ app.get('/qr', requireAuth, async (_req, res) => {
   res.send(`<html><body style="font-family:system-ui;text-align:center;padding:32px"><h2>Scan with Spare WhatsApp → Linked Devices</h2><img src="${imgDataUrl}" /><p>Refreshes every ~20s.</p></body></html>`);
 });
 
-app.post('/pair', requireAuth, async (req, res) => {
+app.post('/tts', requireAuth, async (req, res) => {
   try {
-    if (!sock) return res.status(503).json({ error: 'Socket not initialized' });
-    if (connectionState === 'open') return res.json({ status: 'already_connected' });
-    const phone = String(req.body.phone || '').replace(/\D/g, '');
-    if (phone.length < 11) return res.status(400).json({ error: 'Pass full country code + number, e.g. 919876543210' });
-    const code = await sock.requestPairingCode(phone);
-    res.json({ pairingCode: code });
+    const text = String(req.body?.text || '').trim().slice(0, 600);
+    if (!text) return res.status(400).json({ error: 'Missing text' });
+
+    if (process.env.OPENAI_API_KEY) {
+      const ttsRes = await fetch('https://api.openai.com/v1/audio/speech', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: process.env.OPENAI_TTS_MODEL || 'gpt-4o-mini-tts',
+          voice: process.env.OPENAI_TTS_VOICE || 'coral',
+          input: text,
+          response_format: 'mp3'
+        })
+      });
+      if (ttsRes.ok) {
+        const buf = Buffer.from(await ttsRes.arrayBuffer());
+        res.setHeader('Content-Type', 'audio/mpeg');
+        return res.send(buf);
+      }
+    }
+
+    if (process.env.ELEVENLABS_API_KEY && process.env.ELEVENLABS_VOICE_ID) {
+      const elRes = await fetch(
+        `https://api.elevenlabs.io/v1/text-to-speech/${process.env.ELEVENLABS_VOICE_ID}`,
+        {
+          method: 'POST',
+          headers: {
+            'xi-api-key': process.env.ELEVENLABS_API_KEY,
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg'
+          },
+          body: JSON.stringify({ text, model_id: 'eleven_flash_v2_5' })
+        }
+      );
+      if (elRes.ok) {
+        const buf = Buffer.from(await elRes.arrayBuffer());
+        res.setHeader('Content-Type', 'audio/mpeg');
+        return res.send(buf);
+      }
+    }
+
+    const { MsEdgeTTS, OUTPUT_FORMAT } = await import('msedge-tts');
+    const candidateVoices = [
+      process.env.EDGE_TTS_VOICE || 'en-IN-NeerjaExpressiveNeural',
+      'en-IN-NeerjaNeural',
+      'en-IN-PrabhatNeural'
+    ];
+
+    for (const voiceName of candidateVoices) {
+      const tts = new MsEdgeTTS();
+      try {
+        await tts.setMetadata(voiceName, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+        const streamOrObj = tts.toStream(text);
+        const audioStream = streamOrObj?.audioStream || streamOrObj;
+        const chunks = [];
+        for await (const chunk of audioStream) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const mp3 = Buffer.concat(chunks);
+        if (mp3.length > 256) {
+          res.setHeader('Content-Type', 'audio/mpeg');
+          return res.send(mp3);
+        }
+      } catch (voiceErr) {
+        logger.warn({ voiceName, err: voiceErr.message }, 'Edge TTS voice fallback');
+      } finally {
+        try { tts.close?.(); } catch {}
+      }
+    }
+
+    return res.status(502).json({ error: 'All TTS backends unavailable' });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
