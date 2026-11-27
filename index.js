@@ -841,6 +841,22 @@ app.post('/send-message', requireAuth, async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+app.post('/send-group', requireAuth, async (req, res) => {
+  try {
+    if (!sock || connectionState !== 'open') {
+      return res.status(503).json({ error: 'WhatsApp not connected' });
+    }
+    const groupJid = String(req.body?.groupJid || '').trim();
+    const text = String(req.body?.text || '').trim();
+    if (!groupJid.endsWith('@g.us') || !text) {
+      return res.status(400).json({ error: 'Valid groupJid and text required' });
+    }
+    await sendHumanLikeMessage(groupJid, text);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.post('/tts', requireAuth, async (req, res) => {
   try {
