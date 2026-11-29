@@ -86,8 +86,28 @@ function normalizeRoom(room) {
   return String(room || '').toUpperCase().replace(/ROOM|-|\s+/g, '');
 }
 
+function getBotMentionInfo() {
+  const envPhone = normalizePhone(process.env.BOT_MENTION_PHONE || '');
+  if (envPhone.length === 10) {
+    return { digits: `91${envPhone}`, jid: `91${envPhone}@s.whatsapp.net` };
+  }
+  const raw = String(connectedJid || sock?.user?.id || '');
+  if (!raw || raw.includes('@lid')) return null;
+  const digits = raw.split('@')[0].split(':')[0].replace(/\D/g, '');
+  if (digits.length < 10) return null;
+  return { digits, jid: `${digits}@s.whatsapp.net` };
+}
+
+function getStudentMentionInfo(student) {
+  const phone = normalizePhone(student?.phone);
+  if (phone.length !== 10) return null;
+  return { digits: `91${phone}`, jid: `91${phone}@s.whatsapp.net` };
+}
+
 function isRoom327B(student) {
-  return normalizeRoom(student.allottedClassroom || student.room) === '327B';
+  const curr = normalizeRoom(student.allottedClassroom || student.room);
+  const prev = normalizeRoom(student.previousClassroom || student.previous_classroom);
+  return curr === '115C' || curr === '327B' || prev === '327B';
 }
 
 function properName(raw) {
@@ -129,10 +149,16 @@ function daysUntilBirthday(birthDay, birthMonth, istNow) {
 }
 
 function nextClassmateBirthdayLabel(afterStudent, istNow) {
-  const targetRoom = normalizeRoom(afterStudent.allottedClassroom || '327B') || '327B';
+  const afterIsClassB = isRoom327B(afterStudent);
+  const targetRoom = normalizeRoom(afterStudent.allottedClassroom || '115C') || '115C';
   const currentDays = daysUntilBirthday(afterStudent.birthDay, afterStudent.birthMonth, istNow);
   const peers = students
-    .filter((s) => s.applicationId !== afterStudent.applicationId && normalizeRoom(s.allottedClassroom) === targetRoom && s.birthDay && s.birthMonth)
+    .filter((s) =>
+      s.applicationId !== afterStudent.applicationId &&
+      (afterIsClassB ? isRoom327B(s) : normalizeRoom(s.allottedClassroom) === targetRoom) &&
+      s.birthDay &&
+      s.birthMonth
+    )
     .map((s) => ({ ...s, days: daysUntilBirthday(s.birthDay, s.birthMonth, istNow) }))
     .sort((a, b) => a.days - b.days);
 
@@ -245,9 +271,11 @@ async function sendDiscordErrorBurst(reason, force = false) {
   }
 }
 
-function buildGroupMessage(student, istNow, anonymousOptOut = false) {
+function buildGroupPayload(student, istNow, anonymousOptOut = false) {
   const nextDate = nextClassmateBirthdayLabel(student, istNow);
   const blocks = [];
+  const mentions = [];
+  const studentMention = anonymousOptOut ? null : getStudentMentionInfo(student);
 
   if (anonymousOptOut) {
     blocks.push('🎉🎂 *Happy Birthday to a Classmate in CSE-Gen Class B!* 🎂🎉');
@@ -263,21 +291,48 @@ function buildGroupMessage(student, istNow, anonymousOptOut = false) {
 
     if (gender === 'FEMALE') {
       blocks.push('Age classified for my own survival 😂');
-    } else if (gender === 'MALE' && turningAge) {
-      blocks.push(`Congratulations on turning *${turningAge}* today! 🥳`);
+      const recipient = studentMention ? `@${studentMention.digits}` : 'you';
+      if (studentMention) mentions.push(studentMention.jid);
+      blocks.push(
+        `Wishing ${recipient} an awesome year ahead from *CSE-Gen Class B*! May God bless you with *free 100% attendance* 😂 and zero backlogs. Party is strictly pending — don't try disappearing after class! 🍕🔥`
+      );
+    } else if (gender === 'MALE') {
+      const tag = studentMention ? ` @${studentMention.digits}` : '';
+      if (studentMention) mentions.push(studentMention.jid);
+      if (turningAge) {
+        blocks.push(`Congratulations${tag} on turning *${turningAge}* today! 🥳`);
+      } else {
+        blocks.push(`Congratulations${tag}! 🥳`);
+      }
+      blocks.push(
+        'Wishing you an awesome year ahead from *CSE-Gen Class B*! May God bless you with *free 100% attendance* 😂 and zero backlogs. Party is strictly pending — don\'t try disappearing after class! 🍕🔥'
+      );
+    } else {
+      const recipient = studentMention ? `@${studentMention.digits}` : 'you';
+      if (studentMention) mentions.push(studentMention.jid);
+      blocks.push(
+        `Wishing ${recipient} an awesome year ahead from *CSE-Gen Class B*! May God bless you with *free 100% attendance* 😂 and zero backlogs. Party is strictly pending — don't try disappearing after class! 🍕🔥`
+      );
     }
-
-    blocks.push(
-      'Wishing you an awesome year ahead from *CSE-Gen Class B*! May God bless you with *free 100% attendance* 😂 and zero backlogs. Party is strictly pending — don\'t try disappearing after class! 🍕🔥'
-    );
   }
 
   if (nextDate) {
     blocks.push(`📅 *The next birthday in our class is coming on:* ${nextDate}\n👀 *Guess the person!*`);
   }
 
-  blocks.push('🤖 _This is an Automated Custom Application made by SP._\n_Now no one can escape on their birthdays!_');
-  return blocks.join('\n\n');
+  const bot = getBotMentionInfo();
+  const optOutBlock = bot
+    ? `_Reply with *NO* in DM of this user to opt out:_\n@${bot.digits}`
+    : '_Reply with *NO* in DM of this user to opt out._';
+  if (bot && !mentions.includes(bot.jid)) {
+    mentions.push(bot.jid);
+  }
+
+  blocks.push(
+    `🤖 _This is an Automated Custom Application made by SP._\n_Now no one can escape on their birthdays!_\n${optOutBlock}`
+  );
+
+  return { text: blocks.join('\n\n'), mentions };
 }
 
 function buildPersonalDM(student, istNow) {
@@ -410,11 +465,7 @@ async function runDailyBirthdayDispatch() {
       if (!sentLog[groupKey]) {
         try {
           await sleep(randomJitterMs());
-          const groupText = buildGroupMessage(student, ist, optedOut);
-          const mentions =
-            !optedOut && config.mentionInGroup && normalizePhone(student.phone).length === 10
-              ? [`91${normalizePhone(student.phone)}@s.whatsapp.net`]
-              : [];
+          const { text: groupText, mentions } = buildGroupPayload(student, ist, optedOut);
           await sendHumanLikeMessage(config.targetGroupJid, groupText, mentions);
           sentLog[groupKey] = { at: new Date().toISOString(), anonymous: optedOut };
           writeJSON(SENT_LOG_FILE, sentLog);
@@ -797,13 +848,13 @@ app.post('/test-send', requireAuth, async (req, res) => {
     const dest = targetJid || config.testGroupJid || config.targetGroupJid;
     if (!dest) return res.status(400).json({ error: 'Provide targetJid or set testGroupJid' });
 
-    const text =
+    const payload =
       mode === 'dm'
-        ? buildPersonalDM(stu, ist)
-        : buildGroupMessage(stu, ist, mode === 'group_anonymous');
+        ? { text: buildPersonalDM(stu, ist), mentions: [] }
+        : buildGroupPayload(stu, ist, mode === 'group_anonymous');
 
-    await sendHumanLikeMessage(dest, text);
-    res.json({ ok: true, mode, dest, preview: text });
+    await sendHumanLikeMessage(dest, payload.text, payload.mentions);
+    res.json({ ok: true, mode, dest, preview: payload.text });
   } catch (err) {
     lastError = `Test send failed: ${err.message}`;
     await sendDiscordErrorBurst(lastError, true);
