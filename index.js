@@ -563,50 +563,100 @@ cron.schedule(
   { timezone: 'Asia/Kolkata' }
 );
 
-async function connectWhatsApp() {
+let resolvedWaVersion = null;
+let consecutive405 = 0;
+
+function clearSessionDir() {
+  try {
+    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+    fs.mkdirSync(SESSION_DIR, { recursive: true });
+  } catch (err) {
+    logger.error({ err }, 'Failed clearing session directory');
+  }
+}
+
+async function resolveWAVersion() {
+  try {
+    const mod = await import('@whiskeysockets/baileys');
+    if (typeof mod.fetchLatestWaWebVersion === 'function') {
+      const wa = await mod.fetchLatestWaWebVersion({});
+      if (Array.isArray(wa?.version) && wa.version.length === 3) {
+        return wa.version;
+      }
+    }
+  } catch (err) {
+    logger.warn({ err: err.message }, 'fetchLatestWaWebVersion failed');
+  }
+  try {
+    const latest = await fetchLatestBaileysVersion();
+    if (Array.isArray(latest?.version) && latest.version.length === 3) {
+      return latest.version;
+    }
+  } catch (err) {
+    logger.warn({ err: err.message }, 'fetchLatestBaileysVersion failed');
+  }
+  return [2, 3000, 1033893291];
+}
+
+async function connectWhatsApp({ wipeSession = false } = {}) {
   clearTimeout(reconnectTimer);
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners();
+      sock.end?.();
+    } catch {}
+    sock = null;
+  }
+  if (wipeSession) {
+    clearSessionDir();
+    reconnectAttempts = 0;
+    consecutive405 = 0;
+    lastError = null;
+  }
+
+  latestQR = null;
   connectionState = 'connecting';
 
   const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-  let version;
-  try {
-    const latest = await fetchLatestBaileysVersion();
-    version = latest.version;
-  } catch {
-    version = undefined;
-  }
+  const version = await resolveWAVersion();
+  resolvedWaVersion = version;
 
-  sock = makeWASocket({
+  const currentSock = makeWASocket({
     version,
     logger,
     auth: {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, logger)
     },
-    browser: Browsers.macOS('Desktop'),
+    browser: Browsers.macOS('Chrome'),
     markOnlineOnConnect: false,
     syncFullHistory: false,
     shouldIgnoreJid: (jid) => isJidBroadcast(jid) || isJidNewsletter(jid)
   });
+  sock = currentSock;
 
-  sock.ev.on('creds.update', saveCreds);
-  sock.ev.on('messages.upsert', handleIncomingMessages);
+  currentSock.ev.on('creds.update', saveCreds);
+  currentSock.ev.on('messages.upsert', handleIncomingMessages);
 
-  sock.ev.on('connection.update', async (update) => {
+  currentSock.ev.on('connection.update', async (update) => {
+    if (sock !== currentSock) return;
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
       latestQR = qr;
       connectionState = 'awaiting_qr';
+      consecutive405 = 0;
+      lastError = null;
     }
 
     if (connection === 'open') {
       connectionState = 'open';
       latestQR = null;
       reconnectAttempts = 0;
+      consecutive405 = 0;
       lastError = null;
-      connectedJid = sock.user?.id || 'connected';
-      logger.info({ connectedJid }, 'WhatsApp connected');
+      connectedJid = currentSock.user?.id || 'connected';
+      logger.info({ connectedJid, version }, 'WhatsApp connected');
     }
 
     if (connection === 'close') {
@@ -619,6 +669,16 @@ async function connectWhatsApp() {
         lastError = `WhatsApp logged out (code ${statusCode}). Clear session & re-link via /qr or /pair.`;
         await sendDiscordErrorBurst(lastError, true);
         return;
+      }
+
+      if (statusCode === 405 && !state.creds.registered) {
+        consecutive405 += 1;
+        if (consecutive405 === 2) {
+          logger.warn('Repeated 405 on unregistered session — clearing stale session files');
+          clearSessionDir();
+        }
+      } else {
+        consecutive405 = 0;
       }
 
       reconnectAttempts += 1;
@@ -656,6 +716,7 @@ app.get('/status', requireAuth, (_req, res) => {
     connectionState,
     connectedJid,
     hasQR: Boolean(latestQR),
+    waVersion: resolvedWaVersion,
     studentCount: students.length,
     optOutCount: optOuts.length,
     config,
@@ -669,10 +730,57 @@ app.get('/qr', requireAuth, async (_req, res) => {
     return res.send('<html><body style="font-family:system-ui;padding:32px"><h2>✅ WhatsApp Already Connected</h2></body></html>');
   }
   if (!latestQR) {
-    return res.send('<html><body style="font-family:system-ui;padding:32px"><h2>⏳ Waiting for QR…</h2><p>Refresh in 5 seconds or use /pair.</p></body></html>');
+    return res.send(`<html><head><meta http-equiv="refresh" content="4"></head><body style="font-family:system-ui;padding:32px"><h2>⏳ Waiting for QR…</h2><p>State: <b>${connectionState}</b>${lastError ? `<br/>Error: ${lastError}` : ''}</p><p>Auto-refreshing every 4 seconds…</p></body></html>`);
   }
   const imgDataUrl = await QRCode.toDataURL(latestQR, { width: 340, margin: 2 });
-  res.send(`<html><body style="font-family:system-ui;text-align:center;padding:32px"><h2>Scan with Spare WhatsApp → Linked Devices</h2><img src="${imgDataUrl}" /><p>Refreshes every ~20s.</p></body></html>`);
+  res.send(`<html><head><meta http-equiv="refresh" content="18"></head><body style="font-family:system-ui;text-align:center;padding:32px"><h2>Scan with WhatsApp → Linked Devices</h2><img src="${imgDataUrl}" /><p>Auto-refreshes every 18s.</p></body></html>`);
+});
+
+app.post('/reset-session', requireAuth, async (_req, res) => {
+  try {
+    await connectWhatsApp({ wipeSession: true });
+    res.json({ ok: true, connectionState });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/pair', requireAuth, async (req, res) => {
+  try {
+    if (connectionState === 'open') {
+      return res.status(409).json({ error: 'WhatsApp is already connected' });
+    }
+    const raw = req.body?.phone || req.body?.phoneNumber || req.query?.phone || '';
+    let digits = String(raw).replace(/\D/g, '');
+    if (digits.length === 10) digits = `91${digits}`;
+    if (digits.length < 11) {
+      return res.status(400).json({ error: 'Enter a valid 10-digit Indian phone number (or include country code).' });
+    }
+
+    if (!sock || !latestQR) {
+      await connectWhatsApp({ wipeSession: true });
+      const deadline = Date.now() + 12000;
+      while (!latestQR && connectionState !== 'open' && Date.now() < deadline) {
+        await sleep(400);
+      }
+    }
+
+    if (connectionState === 'open') {
+      return res.status(409).json({ error: 'WhatsApp is already connected' });
+    }
+    if (!sock || !latestQR) {
+      return res.status(503).json({
+        error: lastError || `WhatsApp socket not ready (${connectionState}). Wait 5s and retry.`
+      });
+    }
+
+    const rawCode = await sock.requestPairingCode(digits);
+    const formatted = rawCode?.match(/.{1,4}/g)?.join('-') || rawCode;
+    res.json({ ok: true, code: formatted, pairingCode: formatted, rawCode, phone: digits });
+  } catch (err) {
+    lastError = `Pairing failed: ${err.message}`;
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/tts', requireAuth, async (req, res) => {
